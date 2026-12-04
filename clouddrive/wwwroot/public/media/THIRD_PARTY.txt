@@ -1,0 +1,128 @@
+The media client's in-browser playback (cd-player.js, ours) loads these libraries from this folder only when a title
+needs them; unchanged but for libmedia's chunks 502, 26, 943, 573 and 630 and avplayer.js (below). Each can be replaced
+by another build of the same version.
+
+libmedia/  libmedia 1.3.1 by Gaoxing Zhao. LGPL-3.0-or-later (libmedia/COPYING.LGPLv3).
+           Source: https://github.com/zhaohappy/libmedia (tag v1.3.1).
+           573.avplayer.js: skip deferred Matroska binary payloads and avoid copying unavailable attachment data
+           (large font attachments previously broke container parsing; issue #704). Exposes attachment byte ranges
+           for cd-player.js to load embedded TTF/OTF fonts, and selects Matroska A_PCM/* bit-depth codec IDs using
+           codecId rather than codecName. Reproduced by patch_libmedia.py.
+           630.avplayer.js: parse converted SRT/WebVTT text with the ASS event parser; cd-player.js converts
+           inline HTML styles while preserving ASS alignment overrides. Reproduced by patch_libmedia.py.
+           avplayer.js and its chunks: npm @libmedia/avplayer 1.3.1, dist/umd.
+           decode/*-simd.wasm, resample/, stretchpitch/: the repository's dist/ at v1.3.1 (the SIMD builds of
+           aac, ac3, eac3, dca, mp3, flac, opus, vorbis, pcm, h264, mpeg2video, mpeg4, vp9, av1). They are
+           FFmpeg's decoders (LGPL-2.1-or-later; https://ffmpeg.org), built by libmedia's build/build-decoder.sh
+           from https://github.com/zhaohappy/FFmpeg; that script configures FFmpeg with --enable-gpl
+           --enable-version3, though no GPL-only part of FFmpeg is among these decoders.
+           decode/hevc-simd.wasm: rebuilt by clouddrive_web/tools/hevc/build.sh from the same libmedia7.0
+           FFmpeg fork revision listed below, with libmedia v1.3.1's decoder wrapper and Cheap headers at
+           85cc79e032cbd417e3bb4a218bdf26da537b970b. The 10-bit inverse transforms come from FFmpeg
+           7922d4ca7d310fa3379bc648be2d3c5d97a9e5ab, libavcodec/wasm/hevc/idct.c and idct.h
+           (Copyright 2024 Zhao Zhili, LGPL-2.1-or-later), preserved with the compatibility edit and build
+           instructions in clouddrive_web/tools/hevc/. No GPL/version3 configuration flags; Emscripten 3.1.56.
+           SHA-256 3f952bc7e9ad260bc6bbed18d038364c666cfcf02bd56a8fc6f4db92c0876eb9.
+           avplayer.js now uses twelve frame workers for 4K yuv420p10le HEVC on >=16 logical cores,
+           retaining libmedia's original worker counts for other streams/devices. The change is reproduced
+           by clouddrive_web/tools/truehd/patch_libmedia.py; existing reference-frame discard protection stays.
+           decode/truehd-simd.wasm: ours, not libmedia's: FFmpeg's TrueHD and MLP decoders (LGPL-2.1-or-later),
+           with libavutil and libswresample, built by clouddrive_web/tools/truehd/build.sh from
+           https://github.com/zhaohappy/FFmpeg (branch libmedia7.0, 3a14ab29692763e561610412cdeb1985da4e3cd8)
+           and libmedia v1.3.1's decode.c, configured without --enable-gpl or --enable-version3; emscripten
+           3.1.56. SHA-256 23dc9d28c05dae38c043440ebff7207fc71460e317b8f1e3b34f73f18bd72729.
+           Changed: 502.avplayer.js, libmedia's MPEG-TS reader, by clouddrive_web/tools/truehd/patch_libmedia.py
+           (run on npm's file it gives this one): it reads a Blu-ray's stream types (LPCM, TrueHD, E-AC-3,
+           DTS-HD, DTS Express, PGS) instead of taking them for data; takes stream type 0x86 for DTS-HD MA, not
+           SCTE-35 cues; reads TrueHD's sample rate and channels from its major sync; names each stream's
+           PID in its metadata (cdpid), which a disc's tracks are picked by; and keeps a table section that runs
+           on into the next packets until it is whole (it dropped it, so a PMT longer than one packet, as on a
+           disc with many tracks, was never read); passes over a TrueHD track's AC-3 frames and a DTS-HD
+           track's extension substream; drops a PES begun before a jump in the file (it kept it empty, and a
+           seek by bytes read what followed as a PES and failed); and makes the PGS streams from the PMT when the
+           file opens (made at their first packet, a film whose subtitles start after its logos had none); and
+           takes a picture for a keyframe from its NAL units (H.264 IDR or recovery point, HEVC and VVC IDR or
+           CRA) as well as from random_access_indicator, which a Blu-ray sets on a PES's last packet, not its
+           first: no picture was a keyframe, none was indexed, and every seek, two at each change of sound,
+           searched the whole file by bytes (some 25 s on a 64 GB disc).
+           Changed: 26.avplayer.js, libmedia's MP4 writer (what it hands the browser's player), by the same script:
+           a Dolby Vision picture gets the sample entry and dvcC/dvvC box cd-player gives it in the stream's
+           metadata; and AC-3/E-AC-3 get their dac3/dec3 from the stream's rate, channels and bitrate (it read
+           parsed packet info nothing filled, threw, and the browser's player never started). The browser's player
+           is told the film's length as it opens (avplayer.js passes it): the fragments' own, 0xFFFFFFFF, was kept
+           until the end, and Safari's full screen bar showed a film a day long.
+           Changed: 943.avplayer.js, libmedia's MP4 reader, by the same script: an HEVC track whose hvcC lists no
+           parameter sets takes them from its first sample (else a decoder started past it had none, and the codec
+           named for the browser's player was garbled); a file over the network is read by time where a track is
+           stored GBs from the others (DVSUX's subtitles), and a jump ahead over 4 MB is a seek (it read through the
+           gap, and a gap over 2 GB, cut to 32 bits, went backwards: a seek failed with "demux error, code: -2").
+           A track over 4 MB from the picture's next sample is read over a connection of its own, in windows of up
+           to 32 MB (4 MB for a subtitle) usable as their bytes come: in one reader, after a seek, each frame was a
+           jump and the stream opened again, for as long as the film played on. Parameter sets a sample stores after
+           its picture (the next keyframe's, in WEB-DL MP4s) are cut: Apple's decoder takes that frame for bad data
+           (Safari: "Media failed to decode"). An hvcC built from the first sample lists each set once.
+           Changed: avplayer.js, libmedia's 10-bit WebGPU renderer, by the same script: a Dolby Vision profile 5 or
+           profile 8.1/7 BL frame decoded here (its FFmpeg hands each frame parsed metadata plus the raw RPU buffer)
+           is reshaped in ETSI 2^B code space clamped to authored outer pivots, runs dynamic L1/L2/L3/L5/L8/L10
+           display mapping in WGSL, and outputs 100-nit BT.709 (SDR) or extended-range Display-P3 on rgba16float
+           when `(dynamic-range: high)` and WebGPU extended tone mapping are supported, in place of the colour steps
+           for its untagged base; it tells the page whether it does (a BroadcastChannel); its render bundle uses
+           `draw(4, 1, 0, 0)` (removing libmedia's 4x duplicate quad overdraw) and the DV DM shader avoids redundant PQ
+           round-trips and gates L8 secondary trims. Its demuxer takes the file's address for the far tracks above
+           (cdFarUrl). Its seek stops and clears the subtitles before the demuxer moves, not
+           after it's done: the new place's lines, read while a slow decoder caught up, were cleared with the rest.
+           The canvas it makes again when its GPU context is lost (going full screen can) takes the old one's place,
+           and the subtitles follow it: appended after them, it went below the box, and they kept measuring the old
+           canvas, gone from the page, so none showed again. An audio stream picked while it plays is checked by
+           the player's isCodecIdSupported, as one picked at the start is, not by its own list of codecs, which has no
+           TrueHD, MLP or LPCM: switching to one of those failed with "select audio stream not support". One with
+           the same codec, rate and channels as the one playing (a Blu-ray's two AC-3 5.1 tracks) has its decoder
+           opened again, as any other has: only the demuxer was moved over to it, the sound's renderer then waited for
+           good for a frame, and in Safari the picture and the sound stopped.
+           Its software video decoder, falling behind, never skips B frames (FFmpeg's skip_frame step 16): in HEVC,
+           and H.264 with B-pyramids, they are references, and every picture after them up to the next keyframe broke
+           into grey blocks; it goes from skipping non-reference frames to keeping intra frames only. Its WebCodecs
+           decoder keeps the stream's colours (from the codec parameters) when it opens, and a frame calling itself
+           otherwise is made again from its planes with them: Safari hands an HDR picture back as 8-bit frames still
+           holding the PQ BT.2020 values but called BT.709/sRGB, which it then drew washed out. Its WebCodecs decoder,
+           starting an HEVC picture at a CRA keyframe (a seek, or a change of sound), drops the RASL pictures after
+           it, as FFmpeg's decoder does: they refer to pictures before it, and Apple's decoder failed on them, after
+           which libmedia decoded the film in software (Safari: a 4K picture all but stopped). Its packet pool
+           looks for a free packet from where it last stopped, not from its first each time: holding thousands (a
+           TrueHD track, 1200 packets a second, or the TrueHD tracks not played) it took over a millisecond for each
+           packet read in Safari. Without threads, a TrueHD or MLP track's packets go to its decoder up to 24 in one
+           message between workers, split again there into the same packets: one message each, fewer than its 1200 a
+           second got through in Safari, and a 4K film with TrueHD played at a quarter of its speed. Its decoded frames
+           go on to the sound's renderer the same way, up to 24 in one message (one each, an iPhone's sound ran dry
+           over http and clicked). Without AudioWorklet (a page not on HTTPS) it plays the sound from the page's
+           thread, in chunks scheduled ahead: a chunk scheduled late starts from then, not at its time already past
+           (and every chunk after it late, each with a gap before it); a pull fills the queue back up to two chunks (it
+           refilled an empty one only, and from then on every chunk had a gap before it: an iPhone's sound clicked
+           throughout); a phone's chunks are 120 ms, not 80. Its demuxer reads ahead 8 s of each stream played, counted
+           from that stream's own frame rate: it took one count for all from the busiest stream in the file, and with a
+           Blu-ray's DTS playing beside its TrueHD it read 100 s of the film ahead while paused, a GB, and an iPhone's
+           Safari reloaded the page. With no sound running (a page Safari holds the sound of) a frame already due plays
+           on at once, not one per timer: a TrueHD film went at a fifth of its speed. Its default PCM wasm lookup now
+           includes 65536 (PCM_S16LE).
+           Changed: 630.avplayer.js, libmedia's subtitles, by the same script: its lines are kept in time order and
+           one read twice (asked for before a seek, answered after it) is shown once; they can follow another canvas.
+
+ffaudio/   Ours: FFmpeg's DTS, AC-3/E-AC-3 and ALAC decoders and its DTS and AC-3 parsers (LGPL-2.1-or-later;
+           https://ffmpeg.org), with libavutil, behind clouddrive_web/tools/ffaudio/ffaudio.c, for the music the media
+           client decodes in the page (.dts, .ac3, an .m4a's ALAC). Built by clouddrive_web/tools/ffaudio/build.sh from
+           https://github.com/zhaohappy/FFmpeg (branch libmedia7.0, 3a14ab29692763e561610412cdeb1985da4e3cd8),
+           configured without --enable-gpl or --enable-version3; emscripten 3.1.56. ffaudio.wasm SHA-256
+           bbe2724ec3c66c665efb2956ac91bbe4e50ec96cd097adf6c60476b60588a786.
+
+jassub/    JASSUB 1.8.8 (libass in WebAssembly). MIT (jassub/LICENSE); the libraries built into the worker
+           (libass, FreeType, HarfBuzz, FriBidi, Fontconfig, Expat, Brotli…) and their licences: jassub/COPYRIGHT.
+           Source: https://github.com/ThaUnknown/jassub, npm jassub 1.8.8. default.woff2 is Liberation Sans
+           (SIL OFL 1.1).
+
+libpgs/    libpgs-js 0.9.0 by David Schulte. MIT (libpgs/LICENSE).
+           Source: https://github.com/Arcus92/libpgs-js, npm libpgs 0.9.0.
+
+fonts/     NotoSansSC-subtitle.woff2: Noto Sans SC Regular 2.004 (Adobe / Google), cut down to ASCII, Latin-1,
+           punctuation, kana and every character of GB2312 and Big5 (17,399 characters), as WOFF2, for ASS
+           subtitles in Chinese when the subtitle names a font the browser can't give libass. SIL OFL 1.1
+           (fonts/OFL.txt). Source: https://github.com/notofonts/noto-cjk.
