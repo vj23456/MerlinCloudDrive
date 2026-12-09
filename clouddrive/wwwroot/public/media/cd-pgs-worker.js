@@ -246,6 +246,72 @@
     return [r, g, b, alpha & 0xff];
   }
 
+  function tintPaletteForSecondary(palette) {
+    const out = new Uint8ClampedArray(palette);
+    for (let i = 0; i < out.length; i += 4) {
+      const a = out[i + 3];
+      if (a === 0) continue;
+      const r = out[i];
+      const g = out[i + 1];
+      const b = out[i + 2];
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      if (chroma <= 24) {
+        out[i + 2] = 0;
+      } else if (chroma < 56) {
+        out[i + 2] = Math.round(b * (chroma - 24) / 32);
+      }
+    }
+    return out;
+  }
+
+  function resamplePremultipliedRgba(src, srcStrideW, srcX, srcY, srcW, srcH, dst, dstStrideW, dstX, dstY, dstW, dstH) {
+    if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return;
+    const scaleX = srcW / dstW;
+    const scaleY = srcH / dstH;
+    for (let y = 0; y < dstH; y++) {
+      const syf = Math.max(0, Math.min(srcH - 1, (y + 0.5) * scaleY - 0.5));
+      const y0 = Math.floor(syf);
+      const y1 = Math.min(srcH - 1, y0 + 1);
+      const fy = syf - y0;
+      const wY0 = 1 - fy;
+      const wY1 = fy;
+      const row0 = (srcY + y0) * srcStrideW;
+      const row1 = (srcY + y1) * srcStrideW;
+      const dRow = (dstY + y) * dstStrideW;
+      for (let x = 0; x < dstW; x++) {
+        const sxf = Math.max(0, Math.min(srcW - 1, (x + 0.5) * scaleX - 0.5));
+        const x0 = Math.floor(sxf);
+        const x1 = Math.min(srcW - 1, x0 + 1);
+        const fx = sxf - x0;
+        const w00 = (1 - fx) * wY0;
+        const w10 = fx * wY0;
+        const w01 = (1 - fx) * wY1;
+        const w11 = fx * wY1;
+
+        const i00 = (row0 + srcX + x0) * 4;
+        const i10 = (row0 + srcX + x1) * 4;
+        const i01 = (row1 + srcX + x0) * 4;
+        const i11 = (row1 + srcX + x1) * 4;
+
+        const a00 = src[i00 + 3], a10 = src[i10 + 3], a01 = src[i01 + 3], a11 = src[i11 + 3];
+        const a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+        const di = (dRow + dstX + x) * 4;
+        if (a <= 0.5) {
+          dst[di] = dst[di + 1] = dst[di + 2] = dst[di + 3] = 0;
+          continue;
+        }
+        const pr = src[i00] * a00 * w00 + src[i10] * a10 * w10 + src[i01] * a01 * w01 + src[i11] * a11 * w11;
+        const pg = src[i00 + 1] * a00 * w00 + src[i10 + 1] * a10 * w10 + src[i01 + 1] * a01 * w01 + src[i11 + 1] * a11 * w11;
+        const pb = src[i00 + 2] * a00 * w00 + src[i10 + 2] * a10 * w10 + src[i01 + 2] * a01 * w01 + src[i11 + 2] * a11 * w11;
+        const invA = 1.0 / a;
+        dst[di] = Math.min(255, Math.round(pr * invA));
+        dst[di + 1] = Math.min(255, Math.round(pg * invA));
+        dst[di + 2] = Math.min(255, Math.round(pb * invA));
+        dst[di + 3] = Math.min(255, Math.round(a));
+      }
+    }
+  }
+
   function touchLru(map, key, val, limit) {
     if (map.has(key)) {
       map.delete(key);
@@ -272,7 +338,30 @@
    */
   class PgsDecoder {
     constructor() {
+      this.secondary = null;
+      this._secScratch = null;
       this.reset();
+    }
+
+    setSecondary(cfg) {
+      if (!cfg) {
+        this.secondary = null;
+        return;
+      }
+      this.secondary = {
+        placement: cfg.placement === 'bottom' ? 'bottom' : 'top',
+        lift: Number(cfg.lift) || 0,
+        scale: Math.max(0.5, Math.min(1.2, Number(cfg.scale) || 0.9)),
+      };
+    }
+
+    _getSecScratchBuffer(byteLength) {
+      if (!this._secScratch || this._secScratch.length < byteLength) {
+        this._secScratch = new Uint8ClampedArray(byteLength);
+      }
+      const view = this._secScratch.subarray(0, byteLength);
+      view.fill(0);
+      return view;
     }
 
     reset() {
@@ -560,8 +649,11 @@
       const canvasH = this.compositionHeight;
       if (canvasW <= 0 || canvasH <= 0) return null;
 
-      const outRgba = this._getCanvasBuffer(canvasW * canvasH * 4);
+      const sec = this.secondary;
+      const activePalette = sec ? tintPaletteForSecondary(palette) : palette;
+      const compRgba = sec ? this._getSecScratchBuffer(canvasW * canvasH * 4) : this._getCanvasBuffer(canvasW * canvasH * 4);
       let drewAny = false;
+      let cMinX = canvasW, cMinY = canvasH, cMaxX = 0, cMaxY = 0;
 
       for (let i = 0; i < this.compositionObjects.length; i++) {
         const compObj = this.compositionObjects[i];
@@ -590,8 +682,12 @@
 
         const adjSrcX = srcX + (clipLeft - compObj.x);
         const adjSrcY = srcY + (clipTop - compObj.y);
-        const objRgba = this._decodeRle(this._getFlatRle(obj), obj.width, obj.height, palette);
+        const objRgba = this._decodeRle(this._getFlatRle(obj), obj.width, obj.height, activePalette);
         drewAny = true;
+        if (clipLeft < cMinX) cMinX = clipLeft;
+        if (clipTop < cMinY) cMinY = clipTop;
+        if (clipRight > cMaxX) cMaxX = clipRight;
+        if (clipBottom > cMaxY) cMaxY = clipBottom;
 
         // Porter-Duff source-over compositing on straight RGBA.
         for (let r = 0; r < visH; r++) {
@@ -600,12 +696,12 @@
           for (let c = 0; c < visW; c++, si += 4, di += 4) {
             const sa = objRgba[si + 3];
             if (sa === 0) continue;
-            const da = outRgba[di + 3];
+            const da = compRgba[di + 3];
             if (sa === 255 || da === 0) {
-              outRgba[di] = objRgba[si];
-              outRgba[di + 1] = objRgba[si + 1];
-              outRgba[di + 2] = objRgba[si + 2];
-              outRgba[di + 3] = sa;
+              compRgba[di] = objRgba[si];
+              compRgba[di + 1] = objRgba[si + 1];
+              compRgba[di + 2] = objRgba[si + 2];
+              compRgba[di + 3] = sa;
               continue;
             }
             const saN = sa / 255.0;
@@ -614,16 +710,45 @@
             const outAN = saN + daRem;
             if (outAN <= 0) continue;
             const invOutA = 1.0 / outAN;
-            outRgba[di] = Math.min(255, Math.round((objRgba[si] * saN + outRgba[di] * daRem) * invOutA));
-            outRgba[di + 1] = Math.min(255, Math.round((objRgba[si + 1] * saN + outRgba[di + 1] * daRem) * invOutA));
-            outRgba[di + 2] = Math.min(255, Math.round((objRgba[si + 2] * saN + outRgba[di + 2] * daRem) * invOutA));
-            outRgba[di + 3] = Math.min(255, Math.round(outAN * 255.0));
+            compRgba[di] = Math.min(255, Math.round((objRgba[si] * saN + compRgba[di] * daRem) * invOutA));
+            compRgba[di + 1] = Math.min(255, Math.round((objRgba[si + 1] * saN + compRgba[di + 1] * daRem) * invOutA));
+            compRgba[di + 2] = Math.min(255, Math.round((objRgba[si + 2] * saN + compRgba[di + 2] * daRem) * invOutA));
+            compRgba[di + 3] = Math.min(255, Math.round(outAN * 255.0));
           }
         }
       }
 
       if (!drewAny) return null;
-      return { width: canvasW, height: canvasH, rgba: outRgba };
+      if (!sec) return { width: canvasW, height: canvasH, rgba: compRgba };
+
+      let bMinX = cMaxX, bMinY = cMaxY, bMaxX = -1, bMaxY = -1;
+      for (let y = cMinY; y < cMaxY; y++) {
+        let di = (y * canvasW + cMinX) * 4 + 3;
+        for (let x = cMinX; x < cMaxX; x++, di += 4) {
+          if (compRgba[di] > 8) {
+            if (x < bMinX) bMinX = x;
+            if (x > bMaxX) bMaxX = x;
+            if (y < bMinY) bMinY = y;
+            if (y > bMaxY) bMaxY = y;
+          }
+        }
+      }
+      if (bMaxX < bMinX || bMaxY < bMinY) return null;
+
+      const srcW = bMaxX - bMinX + 1;
+      const srcH = bMaxY - bMinY + 1;
+      const scale = sec.scale;
+      const dstW = Math.max(1, Math.min(canvasW, Math.round(srcW * scale)));
+      const dstH = Math.max(1, Math.min(canvasH, Math.round(srcH * scale)));
+      const dstX = Math.max(0, Math.min(canvasW - dstW, Math.round((canvasW - dstW) / 2)));
+      const liftFrac = Math.max(0, Math.min(0.4, sec.lift / 100));
+      const dstY = sec.placement === 'bottom'
+        ? Math.max(0, Math.min(canvasH - dstH, Math.round(canvasH * (1 - 0.032 - liftFrac) - dstH)))
+        : Math.max(0, Math.min(canvasH - dstH, Math.round(canvasH * (0.032 + liftFrac))));
+
+      const outRgba = this._getCanvasBuffer(canvasW * canvasH * 4);
+      resamplePremultipliedRgba(compRgba, canvasW, bMinX, bMinY, srcW, srcH, outRgba, canvasW, dstX, dstY, dstW, dstH);
+      return { width: canvasW, height: canvasH, rgba: outRgba, heightPct: (dstH / canvasH) * 100 };
     }
 
     feedDisplaySetBytes(bytes, decodeBitmaps) {
@@ -686,6 +811,8 @@
       PgsDecoder,
       indexAtOrBefore,
       ycbcrToRgbaBt709Limited,
+      tintPaletteForSecondary,
+      resamplePremultipliedRgba,
     };
   }
 
@@ -706,6 +833,8 @@
     const decoder = new PgsDecoder();
     let lastRenderedIdx = -1;
     let loadSeq = 0;
+    let isSecondary = false;
+    let lastTimeSec = NaN;
 
     function releaseStorage() {
       bufferBytes = null;
@@ -755,6 +884,9 @@
       } else {
         self.postMessage({ op: 'frame', clear: true });
       }
+      if (isSecondary) {
+        self.postMessage({ op: 'metrics', active: false, heightPct: 0 });
+      }
     }
 
     function drawFrame(frame) {
@@ -774,6 +906,9 @@
           { op: 'frame', clear: false, width: frame.width, height: frame.height, buffer: copy.buffer },
           [copy.buffer]
         );
+      }
+      if (isSecondary) {
+        self.postMessage({ op: 'metrics', active: true, heightPct: frame.heightPct || 0 });
       }
     }
 
@@ -994,7 +1129,18 @@
         });
         return;
       }
+      if (msg.op === 'setSecondary') {
+        isSecondary = !!msg.secondary;
+        decoder.setSecondary(msg.secondary || null);
+        lastRenderedIdx = -1;
+        const seq = loadSeq;
+        if (currentIndex && Number.isFinite(lastTimeSec)) {
+          opQueue = opQueue.then(() => seq === loadSeq ? handleRender(lastTimeSec, seq) : undefined).catch(() => {});
+        }
+        return;
+      }
       if (msg.op === 'render') {
+        lastTimeSec = msg.time;
         pendingRenderTime = msg.time;
         if (!renderScheduled) {
           renderScheduled = true;

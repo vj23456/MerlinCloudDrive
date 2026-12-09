@@ -44,13 +44,18 @@ libmedia/  libmedia 1.3.1 by Gaoxing Zhao. LGPL-3.0-or-later (libmedia/COPYING.L
            takes a picture for a keyframe from its NAL units (H.264 IDR or recovery point, HEVC and VVC IDR or
            CRA) as well as from random_access_indicator, which a Blu-ray sets on a PES's last packet, not its
            first: no picture was a keyframe, none was indexed, and every seek, two at each change of sound,
-           searched the whole file by bytes (some 25 s on a 64 GB disc).
+           searched the whole file by bytes (some 25 s on a 64 GB disc); its syncTSPacket validates 192-byte M2TS
+           packet grid, TS header bits, and PMT PIDs in memory and guards PUSI scanning so arrival timestamps
+           containing 0x47 cannot cause misaligned seeks or uncaught sync errors; its seekInBytes ignores PGS
+           subtitle burst bitrates and uses duration-based byte-rate and secant refinement.
            Changed: 26.avplayer.js, libmedia's MP4 writer (what it hands the browser's player), by the same script:
            a Dolby Vision picture gets the sample entry and dvcC/dvvC box cd-player gives it in the stream's
            metadata; and AC-3/E-AC-3 get their dac3/dec3 from the stream's rate, channels and bitrate (it read
            parsed packet info nothing filled, threw, and the browser's player never started). The browser's player
            is told the film's length as it opens (avplayer.js passes it): the fragments' own, 0xFFFFFFFF, was kept
-           until the end, and Safari's full screen bar showed a film a day long.
+           until the end, and Safari's full screen bar showed a film a day long. Errors during MediaSource
+           addSourceBuffer/mux setup are reported via mseError instead of hanging player.play() as an unhandled
+           worker rejection, and startMux converts pre-play seek targets compared against stream timestamps to ms.
            Changed: 943.avplayer.js, libmedia's MP4 reader, by the same script: an HEVC track whose hvcC lists no
            parameter sets takes them from its first sample (else a decoder started past it had none, and the codec
            named for the browser's player was garbled); a file over the network is read by time where a track is
@@ -103,7 +108,15 @@ libmedia/  libmedia 1.3.1 by Gaoxing Zhao. LGPL-3.0-or-later (libmedia/COPYING.L
            Blu-ray's DTS playing beside its TrueHD it read 100 s of the film ahead while paused, a GB, and an iPhone's
            Safari reloaded the page. With no sound running (a page Safari holds the sound of) a frame already due plays
            on at once, not one per timer: a TrueHD film went at a fifth of its speed. Its default PCM wasm lookup now
-           includes 65536 (PCM_S16LE).
+           includes 65536 (PCM_S16LE). When WebGL is unavailable (hardware acceleration disabled, VM/RDP, or after a
+           browser GPU crash), wasmPlayerSupported still accepts 2D canvas, checkUseMSE checks
+           MediaSource.isTypeSupported before forcing MSE, mseError forwards to AVPlayer.onError, and
+           VideoRenderPipeline falls back to a Canvas 2D AVFrame renderer (zero-copy VideoFrame on HTTPS, software
+           YUV-to-ImageData on plain HTTP) when both WebGPU and WebGL fail; estimateDurationFromPts stops tail
+           reads once active audio/video streams have durations (avoiding extra reads for PMT PGS streams);
+           DemuxerThread.seek catches errors without leaving the demux loop stopped and forwards streamIndex on
+           pre-play seeks; AVPlayer.seek resolves the best audio/video stream before play(); and
+           AudioRenderThread.syncSeekTime retains its pulled frame when seek time < 0.
            Changed: 630.avplayer.js, libmedia's subtitles, by the same script: its lines are kept in time order and
            one read twice (asked for before a seek, answered after it) is shown once; they can follow another canvas.
 

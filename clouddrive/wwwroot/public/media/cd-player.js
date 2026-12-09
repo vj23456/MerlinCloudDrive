@@ -614,7 +614,7 @@
       this.container = container;
       this.opts = opts || {};
       this.player = null;
-      this.time = 0;
+      this.time = Math.max(0, Number(this.opts.start) || 0);
       // libmedia's clock reads the file's own timestamps; ours counts from the first picture's (seconds)
       this.origin = 0;
       this.duration = 0;
@@ -640,6 +640,18 @@
       this.pgsFeedIndex = -1;
       this.pgsOverlay = null;
       this.subTurn = 0;
+      this.sub2Wanted = this.opts.subtitle2 === undefined ? -1 : this.opts.subtitle2;
+      this.sub2Embedded = -1;
+      this.priReadIdx = -1;
+      this.secReadIdx = -1;
+      this.subReadKey = undefined;
+      this.secAttachedIndex = -1;
+      this.secPort = null;
+      this.secPgsFeed = null;
+      this.secPgsOverlay = null;
+      this.secSubTurn = 0;
+      this.secLayout = Object.assign({ placement: 'top', lift: 0, scale: 0.9 }, this.opts.secLayout || {});
+      this.secDelay = Number(this.opts.secDelay) || 0;
       this.seekTo = null;
       this.seeking = null;
       decoders.add(this);
@@ -675,7 +687,9 @@
       const iso = threads();
       const me = this;
       this.url = url;
-      this.subRead = undefined;
+      this.priReadIdx = -1;
+      this.secReadIdx = -1;
+      this.subReadKey = undefined;
       // Safari lets sound start only in a click or key press, and libmedia makes its audio context (one for the page)
       // seconds later, when the file is open: held, the film played silent. The media client starts one in the click
       // that opens the player (`window.__cdSound`), which libmedia takes in place of its own
@@ -771,7 +785,9 @@
       player.isCodecIdSupported = function (id, type, mse) {
         return (!mse && OWN_DECODERS.includes(id)) || listed.apply(this, arguments);
       };
+      let inSeek = false;
       player.on('time', (pts) => {
+        if (inSeek) return;
         this.time = Math.max(0, Number(pts) / 1000 - this.origin);
         this.emit('time', this.time);
       });
@@ -779,12 +795,18 @@
       player.on('playing', () => { this.paused = false; this.emit('playing'); });
       player.on('paused', () => { this.paused = true; this.emit('paused'); });
       player.on('seeking', () => {
+        inSeek = true;
         if (this.pgsFeed) this.pgsFeed.clear();
+        if (this.secPgsFeed) this.secPgsFeed.clear();
         this.softBase = null;
         this.paceBase = null;
         this.emit('waiting');
       });
-      player.on('seeked', () => this.emit('time', this.time));
+      player.on('seeked', () => {
+        inSeek = false;
+        if (Number(player.currentTime) > 0) this.time = this.now();
+        this.emit('time', this.time);
+      });
       player.on('ended', () => { this.ended = true; this.paused = true; this.emit('ended'); });
       player.on('error', (e) => this.emit('error', String((e && e.message) || e)));
       player.on('timeout', () => this.emit('error', 'timeout'));
@@ -825,7 +847,8 @@
       const subs = this.streams.filter((s) => s.type === 'Subtitle');
       if (subs.length) {
         const asked = atOrder(subs, this.subWanted, this.opts.subtitlePids);
-        await this.readSubtitle(asked ? asked.index : -1);
+        const asked2 = atOrder(subs, this.sub2Wanted, this.opts.subtitlePids);
+        await this.readSubtitle(asked ? asked.index : -1, asked2 ? asked2.index : -1);
         this.pgsOk = await hookSubtitles();
         if (this.destroyed) return;
         if (this.pgsOk) {
@@ -841,11 +864,19 @@
             this.pgsFeedIndex = want.index;
           }
         }
+        if (this.sub2Wanted >= 0) {
+          await this.attachSecondaryStream(this.sub2Wanted, false, this.secSubTurn);
+          if (this.destroyed) return;
+        }
       }
       const start = Number(this.opts.start || 0);
+      if (start > 1) {
+        this.time = start;
+        await player.seek(BigInt(Math.floor((start + this.origin) * 1000)));
+        if (this.destroyed) return;
+      }
       await player.play({ audio: true, video: true, subtitle: true });
       if (this.destroyed) return;
-      if (start > 1) await player.seek(BigInt(Math.floor((start + this.origin) * 1000)));
       this.paused = false;
       this.emit('loaded', JSON.stringify({
         duration: this.duration,
@@ -1032,6 +1063,7 @@
       const at = this.now();
       const paused = this.paused;
       const sub = this.subEmbedded;
+      const sub2 = this.sub2Embedded;
       const ext = this.extShown ? this.extSub : null;
       const p = this.player;
       const v = keepVideo && p.isMSE && p.isMSE() ? p.video : null;
@@ -1039,6 +1071,15 @@
       if (v && !v.paused && !v.muted) v.play().catch(() => {});
       this.player = null;
       this.dropPgs();
+      this.closeSecOverlay();
+      if (this.secPort) {
+        this.secPort.onmessage = null;
+        this.secPort.close();
+        this.secPort = null;
+      }
+      this.secPgsFeed = null;
+      this.sub2Embedded = -1;
+      this.secAttachedIndex = -1;
       try {
         await p.stop(true);
       } catch (e) { /* already stopped */ }
@@ -1057,12 +1098,14 @@
       // the subtitle shown read from the start (nothing to read again), or none
       this.subWanted = sub;
       this.subOff = sub < 0;
+      this.sub2Wanted = sub2;
       await this.open(this.url);
       if (this.destroyed || !this.player) return;
       this.player.setVolume(this.muted ? 0 : this.volume);
       if (this.rate !== 1) this.player.setPlaybackRate(this.rate);
       if (ext) await this.addTextSubtitle(...ext);
       else await this.selectSubtitle(sub);
+      if (sub2 >= 0) await this.selectSecondarySubtitle(sub2);
       if (paused) await this.pause();
     }
 
@@ -1123,6 +1166,7 @@
       if (!this.player) return;
       this.time = Math.max(0, seconds);
       if (this.pgsFeed) this.pgsFeed.clear();
+      if (this.secPgsFeed) this.secPgsFeed.clear();
       this.ended = false;
       // libmedia drops a seek asked for during another: the last one asked for goes next, as when skipping on quickly
       this.seekTo = this.time;
@@ -1295,7 +1339,7 @@
       if (switching) await this.player.selectSubtitle(s.id);
       if (!this.player || turn !== this.subTurn) return;
       this.player.setSubtitleEnable(true);
-      const unread = MP4_READ.includes(this.opts.ext) && this.subRead !== s.index;
+      const unread = MP4_READ.includes(this.opts.ext) && this.priReadIdx !== s.index && this.secReadIdx !== s.index;
       await this.readSubtitle(s.index);
       if (!this.player || turn !== this.subTurn) return;
       // what libmedia read ahead of the picture (seconds of it) went by without this subtitle's lines: a new stream,
@@ -1331,15 +1375,168 @@
      * leaves out a stream discarded (48: FFmpeg's AVDISCARD_ALL); no other reader asks. A stream read again starts from
      * the next seek.
      */
-    async readSubtitle(index) {
+    async readSubtitle(index, secIndex) {
       const p = this.player;
-      if (!p || !MP4_READ.includes(this.opts.ext) || this.subRead === index) return;
-      this.subRead = index;
+      const pri = index === undefined ? this.priReadIdx : index;
+      const sec = secIndex === undefined ? this.secReadIdx : secIndex;
+      this.priReadIdx = pri;
+      this.secReadIdx = sec;
+      const keep = [pri, sec].filter((i) => i >= 0).sort((a, b) => a - b);
+      const key = keep.join(',');
+      if (!p || !MP4_READ.includes(this.opts.ext) || this.subReadKey === key) return;
+      this.subReadKey = key;
       try {
         await Promise.all(this.streams.filter((s) => s.type === 'Subtitle')
-          .map((s) => p.constructor.DemuxerThread.setAVStreamDiscard(p.taskId, s.index, s.index === index ? 0 : 48)));
+          .map((s) => p.constructor.DemuxerThread.setAVStreamDiscard(p.taskId, s.index, keep.includes(s.index) ? 0 : 48)));
       } catch (e) {
         console.warn('readSubtitle', e);
+      }
+    }
+
+    closeSecOverlay() {
+      const o = this.secPgsOverlay;
+      this.secPgsOverlay = null;
+      if (o) o.destroy();
+    }
+
+    async dropSecSub(emitClear) {
+      this.secSubTurn++;
+      this.closeSecOverlay();
+      if (this.secPort) {
+        this.secPort.onmessage = null;
+        this.secPort.close();
+        this.secPort = null;
+      }
+      this.secPgsFeed = null;
+      this.sub2Embedded = -1;
+      this.secAttachedIndex = -1;
+      const p = this.player;
+      if (p && p.constructor && p.constructor.DemuxerThread && typeof p.constructor.DemuxerThread.cdSecSub === 'function') {
+        try {
+          await p.constructor.DemuxerThread.cdSecSub(p.taskId, -1, null);
+        } catch (e) { /* closing */ }
+      }
+      await this.readSubtitle(undefined, -1);
+      if (emitClear) this.emit('sub2clear');
+    }
+
+    async attachSecondaryStream(order, seekNow, turn) {
+      const p = this.player;
+      if (!p || turn !== this.secSubTurn) return false;
+      const s = atOrder(this.streams.filter((x) => x.type === 'Subtitle'), order, this.opts.subtitlePids);
+      const pgs = order >= 0 && !!s && s.codecId === PGS;
+      if (order < 0 || !s || !this.subtitleShown(s.codecId) || !p.constructor?.DemuxerThread?.cdSecSub) {
+        await this.dropSecSub(true);
+        if (s) this.emit('subtitle2', 'unshown');
+        return false;
+      }
+      this.closeSecOverlay();
+      if (this.secPort) {
+        this.secPort.onmessage = null;
+        this.secPort.close();
+        this.secPort = null;
+      }
+      const ch = new MessageChannel();
+      this.secPort = ch.port2;
+      this.secAttachedIndex = s.index;
+      this.sub2Embedded = order;
+      const feed = pgs ? new PgsFeed() : null;
+      this.secPgsFeed = feed;
+      if (!pgs) this.emit('sub2clear');
+      ch.port2.onmessage = (ev) => {
+        if (this.destroyed || this.player !== p || turn !== this.secSubTurn || this.secPort !== ch.port2) return;
+        const m = ev.data;
+        if (!m || m.pts === NOPTS || !m.den || !m.data) return;
+        const start = Number(m.pts) * m.num / m.den - this.origin;
+        if (!Number.isFinite(start)) return;
+        if (feed) {
+          feed.packet(m.data, start * 1000);
+          return;
+        }
+        const text = decodeEmbeddedSecText(s.codecId, m.data);
+        if (!text) return;
+        const durSec = (m.dur !== NOPTS && m.dur > BigInt(0)) ? Number(m.dur) * m.num / m.den : 0;
+        const end = durSec > 0 ? start + durSec : start + 4.0;
+        this.emit('sub2cue', JSON.stringify({ start, end, text }));
+      };
+      try {
+        await p.constructor.DemuxerThread.cdSecSub.transfer(ch.port1).invoke(p.taskId, s.index, ch.port1);
+      } catch (e) {
+        console.warn('cdSecSub', e);
+        await this.dropSecSub(true);
+        this.emit('subtitle2', 'unshown');
+        return false;
+      }
+      if (this.destroyed || this.player !== p || turn !== this.secSubTurn) return false;
+      const unread = MP4_READ.includes(this.opts.ext) && this.secReadIdx !== s.index && this.priReadIdx !== s.index;
+      await this.readSubtitle(undefined, s.index);
+      if (this.destroyed || this.player !== p || turn !== this.secSubTurn) return false;
+      if ((seekNow || unread) && !this.ended) {
+        await this.seek(this.now());
+      }
+      return true;
+    }
+
+    async openSecPgsOverlay(turn) {
+      const p = this.player;
+      if (!p || !this.secPgsFeed || turn !== this.secSubTurn) return;
+      this.closeSecOverlay();
+      const o = new Subtitles({ decoder: this }, {
+        kind: 'pgs',
+        feed: this.secPgsFeed,
+        secondary: true,
+        layout: this.secLayout,
+        delay: this.secDelay,
+        onMetrics: (m) => this.emit('sub2pgs', JSON.stringify(m)),
+      });
+      this.secPgsOverlay = o;
+      try {
+        await o.open();
+      } catch (e) {
+        console.warn('secondary PGS', e);
+        if (this.secPgsOverlay === o) {
+          await this.dropSecSub(false);
+          this.emit('subtitle2', 'unshown');
+        }
+      }
+    }
+
+    async selectSecondarySubtitle(order) {
+      if (!this.player) return;
+      if (order < 0) {
+        await this.dropSecSub(true);
+        return;
+      }
+      const subs = this.streams.filter((x) => x.type === 'Subtitle');
+      const s = atOrder(subs, order, this.opts.subtitlePids);
+      if (!s || !this.subtitleShown(s.codecId)) {
+        await this.dropSecSub(true);
+        if (s) this.emit('subtitle2', 'unshown');
+        return;
+      }
+      if (this.sub2Embedded === order && this.secAttachedIndex === s.index && this.secPort) {
+        if (s.codecId === PGS && !this.secPgsOverlay && this.secPgsFeed) {
+          await this.openSecPgsOverlay(this.secSubTurn);
+        }
+        return;
+      }
+      const turn = ++this.secSubTurn;
+      const ok = await this.attachSecondaryStream(order, true, turn);
+      if (!ok || turn !== this.secSubTurn) return;
+      if (s.codecId === PGS) {
+        await this.openSecPgsOverlay(turn);
+      }
+    }
+
+    setSecondaryStyle(placement, lift, scale, delay) {
+      this.secLayout = {
+        placement: placement === 'bottom' ? 'bottom' : 'top',
+        lift: Number(lift) || 0,
+        scale: Number(scale) || 0.9,
+      };
+      this.secDelay = Number(delay) || 0;
+      if (this.secPgsOverlay) {
+        this.secPgsOverlay.setSecondaryStyle(this.secLayout.placement, this.secLayout.lift, this.secLayout.scale, this.secDelay);
       }
     }
 
@@ -1573,7 +1770,7 @@
           }
         };
         put(pic);
-        for (const c of this.container.parentElement.querySelectorAll('canvas.mc-sub-canvas')) put(c);
+        for (const c of this.container.parentElement.querySelectorAll('canvas.mc-sub-canvas, canvas.mc-sub2-canvas')) put(c);
         info(w, h);
       };
       draw();
@@ -1724,6 +1921,13 @@
       this.unwatchHdr = null;
       if (this.onSoftVisibility) document.removeEventListener('visibilitychange', this.onSoftVisibility);
       this.dropPgs();
+      this.closeSecOverlay();
+      if (this.secPort) {
+        this.secPort.onmessage = null;
+        this.secPort.close();
+        this.secPort = null;
+      }
+      this.secPgsFeed = null;
       decoders.delete(this);
       const p = this.player;
       this.player = null;
@@ -1752,6 +1956,45 @@
   }
 
   // ------------------------------------------------------------------------------ subtitles
+
+  const secUtf8 = new TextDecoder('utf-8');
+  const secEntities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', lrm: '\u200e', rlm: '\u200f' };
+
+  function decodeSecEntities(s) {
+    return String(s).replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+      if (e[0] !== '#') return secEntities[e.toLowerCase()] ?? m;
+      const n = e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+      return n > 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : m;
+    });
+  }
+
+  function decodeEmbeddedSecText(codecId, bytes) {
+    if (!bytes || !bytes.length) return '';
+    let text = '';
+    if (codecId === 94213) {
+      if (bytes.length < 2) return '';
+      const len = (bytes[0] << 8) | bytes[1];
+      if (len <= 0) return '';
+      text = secUtf8.decode(bytes.subarray(2, Math.min(bytes.length, 2 + len)));
+    } else if (codecId === 94230 || codecId === 94212) {
+      let raw = secUtf8.decode(bytes).replace(/^\uFEFF/, '');
+      if (!raw || /^\s*Comment\s*:/i.test(raw)) return '';
+      raw = raw.replace(/^\s*Dialogue\s*:\s*/i, '');
+      const parts = raw.split(',');
+      if (parts.length >= 10 && /^\s*\d+:\d{2}:\d{2}[.,]\d+\s*$/.test(parts[1]) && /^\s*\d+:\d{2}:\d{2}[.,]\d+\s*$/.test(parts[2])) {
+        raw = parts.slice(9).join(',');
+      } else if (parts.length >= 9 && /^\s*\d+\s*$/.test(parts[0]) && /^\s*\d+\s*$/.test(parts[1])) {
+        raw = parts.slice(8).join(',');
+      }
+      raw = raw.replace(/\{\\(?:[^}]*\\)?p[1-9]\b[^}]*\}[\s\S]*?(?:\{\\(?:[^}]*\\)?p0\b[^}]*\}|$)/gi, '');
+      text = raw.replace(/\\N/g, '\n').replace(/\\n/g, '\n').replace(/\\h/g, ' ');
+    } else {
+      text = secUtf8.decode(bytes).replace(/<\s*br\s*\/?>/gi, '\n').replace(/<\/\s*p\s*>/gi, '\n');
+    }
+    text = text.replace(/\{\\[^}]*\}/g, '').replace(/<[^>]*>/g, '');
+    text = decodeSecEntities(text);
+    return text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).join('\n');
+  }
 
   const CJK = /[⺀-鿿가-힯豈-﫿＀-￯]/;
 
@@ -1848,13 +2091,17 @@
           throw new Error('No canvas or video element provided');
         }
         const c = document.createElement('canvas');
-        c.className = 'mc-sub-canvas';
+        c.className = opts.secondary
+          ? 'mc-sub2-canvas mc-sub2-canvas--' + (opts.secondary.placement === 'bottom' ? 'bottom' : 'top')
+          : 'mc-sub-canvas';
         c.setAttribute('aria-hidden', 'true');
         c.style.cssText = 'position:absolute;top:0;left:0;right:0;bottom:0;pointer-events:none;object-fit:contain;width:100%;height:100%';
         this.video.parentElement.appendChild(c);
         this.canvas = c;
       }
 
+      this.secondary = opts.secondary || null;
+      this.onMetrics = opts.onMetrics || null;
       this.timeOffset = opts.timeOffset || 0;
       this.disposed = false;
       this._seq = 0;
@@ -1886,6 +2133,9 @@
       if (!transferred) {
         this.ctx2d = this.canvas.getContext('2d');
         this.worker.postMessage({ op: 'init' });
+      }
+      if (this.secondary) {
+        this.setSecondary(this.secondary);
       }
 
       this._onPlay = () => this._startVideoLoop();
@@ -1921,6 +2171,8 @@
           this._pendingLoad = null;
           rej(new Error(msg.message || 'PGS load failed'));
         }
+      } else if (msg.op === 'metrics') {
+        if (this.onMetrics) this.onMetrics({ active: !!msg.active, heightPct: Number(msg.heightPct) || 0 });
       } else if (msg.op === 'frame' && this.ctx2d && this.canvas) {
         if (msg.clear) {
           this.ctx2d.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -1960,6 +2212,22 @@
       const t = this.video.currentTime + this.timeOffset;
       if (force) this._lastSentTime = NaN;
       this.renderAtTimestamp(t);
+    }
+
+    setSecondary(cfg) {
+      this.secondary = cfg || null;
+      if (this.ownsCanvas && this.canvas && this.secondary) {
+        this.canvas.className = 'mc-sub2-canvas mc-sub2-canvas--' + (this.secondary.placement === 'bottom' ? 'bottom' : 'top');
+      }
+      if (!this.disposed && this.worker) {
+        this.worker.postMessage({ op: 'setSecondary', secondary: this.secondary });
+      }
+    }
+
+    setTimeOffset(sec) {
+      this.timeOffset = Number(sec) || 0;
+      this._lastSentTime = NaN;
+      if (this.video) this._syncVideoTime(true);
     }
 
     loadFromUrl(url) {
@@ -2022,6 +2290,10 @@
       if (this.ownsCanvas && this.canvas) {
         this.canvas.remove();
       }
+      if (this.onMetrics) {
+        try { this.onMetrics({ active: false, heightPct: 0 }); } catch (_) {}
+        this.onMetrics = null;
+      }
       this.canvas = null;
       this.ctx2d = null;
     }
@@ -2057,12 +2329,17 @@
       const decoder = this.target.decoder;
       if (decoder) {
         const c = document.createElement('canvas');
-        c.className = 'mc-sub-canvas';
+        c.className = this.sub.secondary
+          ? 'mc-sub2-canvas mc-sub2-canvas--' + (this.sub.layout && this.sub.layout.placement === 'bottom' ? 'bottom' : 'top')
+          : 'mc-sub-canvas';
         c.setAttribute('aria-hidden', 'true');
         c.style.cssText = 'position:absolute;pointer-events:none;z-index:2;left:0;top:0';
         decoder.container.parentElement.appendChild(c);
         this.canvas = c;
         this.place();
+      }
+      if (this.sub.secondary) {
+        this.timeOffset = -(Number(this.sub.delay) || 0);
       }
       if (this.sub.kind === 'ass') await this.openAss();
       else await this.openPgs();
@@ -2126,7 +2403,12 @@
     }
 
     async openPgs() {
-      const options = { workerUrl: BASE + '/cd-pgs-worker.js' };
+      const options = {
+        workerUrl: BASE + '/cd-pgs-worker.js',
+        secondary: this.sub.secondary ? (this.sub.layout || { placement: 'top', lift: 0, scale: 0.9 }) : null,
+        timeOffset: this.sub.secondary ? -(Number(this.sub.delay) || 0) : 0,
+        onMetrics: this.sub.onMetrics || null,
+      };
       if (this.target.video) options.video = this.target.video;
       else options.canvas = this.canvas;
       this.renderer = new CdPgsRenderer(options);
@@ -2168,11 +2450,33 @@
       this.lastTime = -1;
     }
 
+    setSecondaryStyle(placement, lift, scale, delay) {
+      if (!this.sub.secondary) return;
+      this.sub.layout = {
+        placement: placement === 'bottom' ? 'bottom' : 'top',
+        lift: Number(lift) || 0,
+        scale: Number(scale) || 0.9,
+      };
+      this.sub.delay = Number(delay) || 0;
+      this.timeOffset = -this.sub.delay;
+      if (this.canvas) {
+        this.canvas.className = 'mc-sub2-canvas mc-sub2-canvas--' + this.sub.layout.placement;
+      }
+      if (this.renderer) {
+        this.renderer.setTimeOffset(this.timeOffset);
+        this.renderer.setSecondary(this.sub.layout);
+      }
+      if (this.target.decoder && this.renderer && !this.loading) {
+        this.lastTime = -1;
+        this.renderer.renderAtTimestamp(this.target.decoder.now() + this.timeOffset);
+      }
+    }
+
     tick() {
       if (this.gone) return;
       const d = this.target.decoder;
       this.place();
-      const t = d.now() + (this.sub.kind === 'ass' ? this.timeOffset : 0);
+      const t = d.now() + this.timeOffset;
       if (this.renderer) {
         if (this.sub.kind === 'ass') {
           // told when it pauses, plays or jumps, and each second while it plays; between, JASSUB runs its own clock.
@@ -2187,9 +2491,9 @@
             this.sentAt = at;
             this.renderer.setCurrentTime(d.paused, t, d.rate);
           }
-        } else if (!this.loading && Math.abs(d.now() - this.lastTime) > 0.02) {
-          this.lastTime = d.now();
-          this.renderer.renderAtTimestamp(d.now());
+        } else if (!this.loading && Math.abs(t - this.lastTime) > 0.02) {
+          this.lastTime = t;
+          this.renderer.renderAtTimestamp(t);
         }
       }
       this.frame = requestAnimationFrame(() => this.tick());
