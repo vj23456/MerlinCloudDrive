@@ -2517,5 +2517,251 @@
     }
   }
 
-  window.CdMedia = { supported, threads, decodes, Decoder, Subtitles, base: BASE };
+  let thumbQueue = Promise.resolve();
+
+  function thumbJitterBucket(fileName) {
+    const base = String(fileName || '').split('/').pop().split('\\').pop();
+    if (!base) return 0;
+    const bytes = typeof TextEncoder === 'function' ? new TextEncoder().encode(base) : [];
+    let h = 0x811c9dc5;
+    for (let i = 0; i < bytes.length; i++) {
+      h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0;
+    }
+    return h % 9;
+  }
+
+  function thumbTimes(durSec, fileName) {
+    if (!Number.isFinite(durSec) || durSec <= 0) return [5, 15, 30];
+    if (durSec < 30) return [durSec * 0.25, durSec * 0.50, durSec * 0.75];
+    const b = thumbJitterBucket(fileName);
+    const j = b * 0.01;
+    const js = b * 15;
+    return [
+      Math.min(Math.max(durSec * (0.20 + j), 5), 600 + js),
+      Math.min(Math.max(durSec * (0.35 + j), 5), 780 + js),
+      Math.min(Math.max(durSec * (0.50 + j), 5), 960 + js),
+    ];
+  }
+
+  function captureCanvasFrame(srcCanvas, maxWidth) {
+    const w = srcCanvas && srcCanvas.width ? srcCanvas.width : 0;
+    const h = srcCanvas && srcCanvas.height ? srcCanvas.height : 0;
+    if (!w || !h) return null;
+    const tw = Math.min(w, maxWidth || 640);
+    const th = Math.max(1, Math.round(h * tw / w));
+    const c = document.createElement('canvas');
+    c.width = tw;
+    c.height = th;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    try {
+      ctx.drawImage(srcCanvas, 0, 0, tw, th);
+      const rgba = ctx.getImageData(0, 0, tw, th).data;
+      let total = 0;
+      let count = 0;
+      let opaque = 0;
+      for (let y = 0; y < th; y += 4) {
+        const row = y * tw * 4;
+        for (let x = 0; x < tw; x += 4) {
+          const at = row + x * 4;
+          if (rgba[at + 3] > 0) opaque++;
+          total += 0.299 * rgba[at] + 0.587 * rgba[at + 1] + 0.114 * rgba[at + 2];
+          count++;
+        }
+      }
+      if (!count || !opaque) return null;
+      return { dataUrl: c.toDataURL('image/jpeg', 0.85), luma: total / count };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /**
+   * Single-frame video thumbnail via libmedia's WASM decoder + WebGPU DV5/HDR->SDR renderer.
+   * Serialized queue of 1 so gallery cards do not overwhelm WASM worker memory.
+   */
+  function grabVideoThumbnail(url, opts) {
+    const run = () => grabVideoThumbnailImpl(url, opts);
+    const p = thumbQueue.then(run, run);
+    thumbQueue = p.catch(() => null);
+    return p;
+  }
+
+  function isLikelyDvFile(fileName) {
+    return /(?:^|[\s._\-\[\(])(dovi|dolby[\s._\-]?vision|dv[\s._\-]?p?[578]|dv)(?:$|[\s._\-\]\)])/i.test(fileName || '');
+  }
+
+  function thumbBoxDimensions(vs, maxWidth) {
+    const cp = vs && vs.codecparProxy ? vs.codecparProxy : null;
+    let w = cp && cp.width > 0 ? cp.width : 640;
+    let h = cp && cp.height > 0 ? cp.height : 360;
+    const sar = cp && cp.sampleAspectRatio;
+    if (sar && sar.num > 0 && sar.den > 0 && sar.num !== sar.den) {
+      w = Math.max(1, Math.round(w * sar.num / sar.den));
+    }
+    const meta = vs && vs.metadata ? vs.metadata : null;
+    let rot = 0;
+    if (meta && meta.rotate != null) {
+      const parsed = parseInt(meta.rotate, 10);
+      if (Number.isFinite(parsed)) rot = ((parsed % 360) + 360) % 360;
+    }
+    if (rot === 90 || rot === 270) {
+      const tmp = w; w = h; h = tmp;
+    }
+    const cap = maxWidth || 640;
+    const scale = Math.min(cap / Math.max(w, h), 1);
+    const tw = Math.max(16, Math.round(w * scale / 2) * 2);
+    const th = Math.max(16, Math.round(h * scale / 2) * 2);
+    return { width: tw, height: th };
+  }
+
+  function withTimeout(promise, ms) {
+    return Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ms))]);
+  }
+
+  async function grabVideoThumbnailImpl(url, opts) {
+    if (!threads()) return null;
+    const fileName = (opts && opts.fileName) || '';
+    const hasGpu = navigator.gpu ? await softDvPlan({ profile: 5 }) : false;
+    if (!hasGpu && isLikelyDvFile(fileName)) return null;
+
+    try {
+      await script(BASE + '/libmedia/avplayer.js');
+    } catch (e) {
+      return null;
+    }
+    const AVPlayer = window.AVPlayer && (window.AVPlayer.default || window.AVPlayer);
+    if (!AVPlayer || !document.body) return null;
+
+    const absUrl = new URL(url, location.href).href;
+    const maxWidth = (opts && opts.maxWidth) || 640;
+    const dot = fileName.lastIndexOf('.');
+    const ext = (opts && opts.ext) || (dot >= 0 ? fileName.slice(dot + 1).toLowerCase() : '');
+
+    const box = document.createElement('div');
+    box.style.cssText = 'position:fixed;left:0;top:0;width:640px;height:360px;opacity:0.001;pointer-events:none;z-index:-1;overflow:hidden;';
+    document.body.appendChild(box);
+
+    let player = null;
+    let timer = 0;
+    let aborted = false;
+    const deadline = new Promise((resolve) => {
+      timer = setTimeout(() => { aborted = true; resolve(null); }, 15000);
+    });
+
+    const work = (async () => {
+      player = new AVPlayer({
+        container: box,
+        getWasm: (type, codecId) => wasmFor(type, codecId),
+        enableHardware: false,
+        enableWebCodecs: false,
+        checkUseMSE: () => false,
+        enableWorker: true,
+        enableAudioWorklet: false,
+        cdHdrDisplay: false,
+        preLoadTime: 1,
+        findBestStream(streams, mediaType) {
+          if (mediaType !== 0) return undefined;
+          const info = player.getStreams().filter((s) => s.codecparProxy && s.codecparProxy.codecType === 0 && !(s.disposition & 0x400));
+          const pick = pictureOf(info) || info[0];
+          return pick ? streams.find((s) => s.id === pick.id) : undefined;
+        },
+      });
+
+      await player.load(absUrl, { ext: ext || undefined, http: { credentials: 'omit' } });
+      if (aborted) return null;
+      const durSec = Number(player.getDuration()) / 1000;
+      const list = player.getStreams ? player.getStreams() : [];
+      const vs = pictureOf(list);
+      const dims = thumbBoxDimensions(vs, maxWidth);
+      box.style.width = dims.width + 'px';
+      box.style.height = dims.height + 'px';
+      const originSec = (vs && typeof vs.startTime === 'bigint' && vs.startTime >= BigInt(1000) && vs.timeBase && vs.timeBase.den)
+        ? (Number(vs.startTime) * vs.timeBase.num / vs.timeBase.den)
+        : 0;
+
+      const rawTimes = (opts && Array.isArray(opts.times) && opts.times.length)
+        ? opts.times
+        : thumbTimes(durSec, fileName);
+      const candidates = [];
+      for (const raw of rawTimes) {
+        const clamped = Number.isFinite(durSec) && durSec > 0
+          ? Math.max(0.01, Math.min(raw, Math.max(0.01, durSec - 0.1)))
+          : Math.max(0.01, raw);
+        if (!candidates.length || Math.abs(clamped - candidates[candidates.length - 1]) > 0.05) {
+          candidates.push(clamped);
+        }
+      }
+      if (!candidates.length) candidates.push(0.01);
+
+      const waitRender = () => new Promise((res) => {
+        let settled = false;
+        let t = 0;
+        const onEvent = () => {
+          requestAnimationFrame(() => requestAnimationFrame(finish));
+        };
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(t);
+          if (player && player.off) {
+            try { player.off('firstVideoRendered', onEvent); } catch (_) {}
+            try { player.off('seeked', onEvent); } catch (_) {}
+          }
+          res();
+        };
+        t = setTimeout(finish, 2500);
+        if (player.once) {
+          player.once('firstVideoRendered', onEvent);
+          player.once('seeked', onEvent);
+        } else {
+          player.on('firstVideoRendered', onEvent);
+          player.on('seeked', onEvent);
+        }
+      });
+
+      await player.seek(BigInt(Math.floor((candidates[0] + originSec) * 1000)));
+      if (aborted) return null;
+      const firstWait = waitRender();
+      await player.play({ audio: false, video: true, subtitle: false });
+      await firstWait;
+      if (aborted) return null;
+      try { await player.pause(); } catch (_) {}
+
+      let lastDark = null;
+      for (let i = 0; i < candidates.length; i++) {
+        if (aborted) return null;
+        if (i > 0) {
+          const wSeek = waitRender();
+          await player.seek(BigInt(Math.floor((candidates[i] + originSec) * 1000)));
+          await wSeek;
+          if (aborted) return null;
+        }
+        const shot = captureCanvasFrame(player.canvas, maxWidth);
+        if (shot) {
+          if (candidates.length === 1 || shot.luma >= 30) {
+            return shot.dataUrl;
+          }
+          lastDark = shot.dataUrl;
+        }
+      }
+      return lastDark;
+    })().catch(() => null);
+
+    try {
+      return await Promise.race([work, deadline]);
+    } finally {
+      clearTimeout(timer);
+      aborted = true;
+      const p = player;
+      player = null;
+      if (p) {
+        try { await withTimeout(Promise.resolve().then(() => p.stop()), 2000); } catch (e) { /* gone */ }
+        try { await withTimeout(Promise.resolve().then(() => p.destroy()), 2000); } catch (e) { /* gone */ }
+      }
+      box.remove();
+    }
+  }
+
+  window.CdMedia = { supported, threads, decodes, grabVideoThumbnail, Decoder, Subtitles, base: BASE };
 })();
