@@ -3,9 +3,9 @@
     "description": "一个强大的多云盘管理工具，为用户提供包含云盘本地挂载的一站式的多云盘解决方案", 
     "home_url": "Module_clouddrive.asp", 
     "link": "https://github.com/vj23456/MerlinCloudDrive", 
-    "md5": "4d38f732fe4777fc42f735d5e3953e10", 
+    "md5": "fe2a70be89960fee613e5099cd055fe5", 
     "module": "clouddrive", 
     "tags": "工具", 
     "title": "CloudDrive2", 
-    "version": "1.4.5"
+    "version": "1.5.0"
 }
