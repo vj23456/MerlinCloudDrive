@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="CloudDrive" />
     <link rel="apple-touch-icon" href="/public/icon-maskable-192.png" />
-    <link rel="stylesheet" href="/app.css"/>
+    <link rel="stylesheet" href="/app-d5b0816d9d3addd.css"/>
     
     <link rel="stylesheet" href="/public/lib/fontawesome/css/all.min.css" />
     <!-- async: with no internet, a plain script here holds the whole page blank until its fetch gives up -->
@@ -98,7 +98,7 @@
         [data-theme="dark"] #splash .splash-status { color: #666; }
         #splash.fade-out { opacity: 0; pointer-events: none; }
     </style>
-<link rel="modulepreload" href="/clouddrive_web.js" crossorigin="anonymous"><link rel="modulepreload" href="/snippets/clouddrive_web-4e92a89efce8a84d/inline1.js" crossorigin="anonymous"><link rel="modulepreload" href="/snippets/clouddrive_web-4e92a89efce8a84d/inline0.js" crossorigin="anonymous"><link rel="preload" href="/clouddrive_web_bg.wasm" crossorigin="anonymous" as="fetch" type="application/wasm"></head>
+<link rel="modulepreload" href="/clouddrive_web-90c4bbfe97b1a138.js" crossorigin="anonymous"><link rel="modulepreload" href="/snippets/clouddrive_web-8a5992494c486aa5/inline1.js" crossorigin="anonymous"><link rel="modulepreload" href="/snippets/clouddrive_web-8a5992494c486aa5/inline0.js" crossorigin="anonymous"><link rel="preload" href="/clouddrive_web-90c4bbfe97b1a138_bg.wasm" crossorigin="anonymous" as="fetch" type="application/wasm"></head>
 <body>
     <!-- Unsupported browser / error message — visible by default, hidden by JS if WASM works -->
     <div id="no-wasm" role="alert">
@@ -176,22 +176,29 @@
             var origFetch = window.fetch;
             var bar = document.getElementById('splash-bar');
             var statusEl = document.getElementById('splash-status');
+            window.__wasmLoadStarted = Date.now();
+            window.__wasmLastProgress = window.__wasmLoadStarted;
 
             window.fetch = function(input, init) {
                 var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
                 if (url.indexOf('.wasm') === -1) return origFetch.call(this, input, init);
 
                 if (statusEl) statusEl.textContent = 'Loading...';
+                window.__wasmLastProgress = Date.now();
 
                 return origFetch.call(this, input, init).then(function(response) {
-                    var contentLength = response.headers.get('content-length');
-                    if (!contentLength || !response.body || typeof response.body.getReader !== 'function') {
+                    window.__wasmLastProgress = Date.now();
+                    if (!response.body || typeof response.body.getReader !== 'function') {
                         if (bar) bar.style.width = '90%';
                         if (statusEl) statusEl.textContent = 'Initializing...';
                         return response;
                     }
 
-                    var total = parseInt(contentLength, 10);
+                    var contentLength = response.headers.get('content-length');
+                    var contentEncoding = response.headers.get('content-encoding');
+                    // Browser fetch streams yield decoded bytes, while Content-Length may reflect
+                    // compressed transfer bytes when Content-Encoding is set.
+                    var total = (contentLength && !contentEncoding) ? parseInt(contentLength, 10) : 0;
                     var loaded = 0;
                     var reader = response.body.getReader();
 
@@ -199,6 +206,7 @@
                         start: function(controller) {
                             function pump() {
                                 return reader.read().then(function(result) {
+                                    window.__wasmLastProgress = Date.now();
                                     if (result.done) {
                                         controller.close();
                                         if (bar) bar.style.width = '100%';
@@ -206,9 +214,15 @@
                                         return;
                                     }
                                     loaded += result.value.byteLength;
-                                    var pct = Math.min(Math.round((loaded / total) * 100), 100);
-                                    if (bar) bar.style.width = pct + '%';
-                                    if (statusEl) statusEl.textContent = Math.round(loaded / 1024) + ' / ' + Math.round(total / 1024) + ' KB';
+                                    if (total > 0) {
+                                        var pct = Math.min(Math.round((loaded / total) * 100), 100);
+                                        if (bar) bar.style.width = pct + '%';
+                                        if (statusEl) statusEl.textContent = Math.round(loaded / 1024) + ' / ' + Math.round(total / 1024) + ' KB';
+                                    } else {
+                                        var approxPct = Math.min(Math.round((1 - Math.exp(-loaded / (8 * 1024 * 1024))) * 92), 92);
+                                        if (bar) bar.style.width = Math.max(approxPct, 5) + '%';
+                                        if (statusEl) statusEl.textContent = Math.round(loaded / 1024) + ' KB';
+                                    }
                                     controller.enqueue(result.value);
                                     return pump();
                                 });
@@ -229,8 +243,8 @@
 
     
 <script type="module">
-import init, * as bindings from '/clouddrive_web.js';
-const wasm = await init({ module_or_path: '/clouddrive_web_bg.wasm' });
+import init, * as bindings from '/clouddrive_web-90c4bbfe97b1a138.js';
+const wasm = await init({ module_or_path: '/clouddrive_web-90c4bbfe97b1a138_bg.wasm' });
 
 
 window.wasmBindings = bindings;
@@ -267,15 +281,23 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
                 window.__showUnsupported('Failed to Load', msg + '<br><br>Please try refreshing the page.');
             }
         });
-        // Fallback: if app hasn't loaded after 30s, show timeout error (not browser unsupported)
-        setTimeout(function() {
-            if (!window.__appLoaded && document.getElementById('splash')) {
+        // Fallback: stall-aware watchdog — only fail if loading stalls for 45s or exceeds 3 minutes total.
+        var __splashWatchdog = setInterval(function() {
+            if (window.__appLoaded || !document.getElementById('splash')) {
+                clearInterval(__splashWatchdog);
+                return;
+            }
+            var now = Date.now();
+            var started = window.__wasmLoadStarted || now;
+            var last = window.__wasmLastProgress || started;
+            if ((now - last) > 45000 || (now - started) > 180000) {
+                clearInterval(__splashWatchdog);
                 window.__showUnsupported(
                     'Loading Timeout',
                     'CloudDrive is taking too long to load.<br>Please check your network connection and try refreshing the page.'
                 );
             }
-        }, 30000);
+        }, 5000);
     </script>
     <script>
         if ('serviceWorker' in navigator) {

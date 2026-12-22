@@ -1,5 +1,9 @@
 KoolCenter CloudDrive2 Changelog
 ===========================================
+1.5.0
+   - update     更新内核到v1.2.4
+   - update     使用全新皮肤
+
 1.4.5
    - update     更新内核到v1.2.3
 

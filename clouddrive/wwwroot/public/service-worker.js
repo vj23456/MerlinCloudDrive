@@ -1,4 +1,5 @@
-const CACHE_NAME = 'clouddrive-cache-v2';
+const CACHE_NAME = 'clouddrive-cache-v3';
+const HASHED_ASSET_RE = /-[0-9a-f]{16}(?:_bg)?\.(?:wasm|js|css)$/;
 
 self.addEventListener('install', event => {
     self.skipWaiting();
@@ -26,17 +27,34 @@ self.addEventListener('fetch', event => {
     // "TypeError: Failed to fetch" instead of the browser's own error page.
     if (!(/\.(wasm|js|css|png|ico|woff2?|ttf|svg)$/.test(url.pathname))) return;
 
-    // Network-first for static assets: always try fresh content, fall back to cache
-    // when offline. This ensures rebuilds are picked up immediately.
+    if (HASHED_ASSET_RE.test(url.pathname)) {
+        // Content-hashed bundles are immutable: serve from cache immediately, populate on miss.
+        event.respondWith(
+            caches.open(CACHE_NAME).then(cache =>
+                cache.match(request).then(cached => {
+                    if (cached) return cached;
+                    return fetch(request).then(response => {
+                        if (response.ok) cache.put(request, response.clone());
+                        return response;
+                    });
+                })
+            )
+        );
+        return;
+    }
+
+    // Stale-while-revalidate for other static assets: fast repeat loads with background freshness.
     event.respondWith(
-        fetch(request)
-            .then(response => {
-                if (response.ok) {
-                    const clone = response.clone();
-                    caches.open(CACHE_NAME).then(cache => cache.put(request, clone));
-                }
-                return response;
+        caches.open(CACHE_NAME).then(cache =>
+            cache.match(request).then(cached => {
+                const network = fetch(request)
+                    .then(response => {
+                        if (response.ok) cache.put(request, response.clone());
+                        return response;
+                    })
+                    .catch(() => cached);
+                return cached || network;
             })
-            .catch(() => caches.match(request))
+        )
     );
 });

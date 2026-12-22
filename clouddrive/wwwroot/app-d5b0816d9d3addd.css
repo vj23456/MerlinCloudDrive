@@ -15906,3 +15906,61 @@ button.mc-photo-minimap:focus-visible { outline: 2px solid #8ab4f8; outline-offs
 .touch-device .mc-episode-del { opacity: 1; }
 .mc-episode-del:hover { background: var(--mc-danger); color: #fff; }
 .mc-photo-viewer-del:hover { color: var(--mc-danger); }
+
+/* Media Server: Sync folder cleanup & optimization */
+@media (min-width: 1200px) {
+    .ms-grid > .setting-group.ms-sync-card { grid-column: 1 / -1; }
+}
+.ms-sync-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.ms-sync-header h3 { margin-bottom: 4px; }
+.ms-sync-banner-warn, .ms-sync-banner-err {
+    display: flex; align-items: flex-start; gap: 10px;
+    padding: 10px 12px; border-radius: var(--border-radius); margin: 12px 0;
+    font-size: 13px; line-height: 1.45;
+}
+.ms-sync-banner-warn {
+    background: rgba(217, 119, 6, 0.12);
+    border: 1px solid rgba(217, 119, 6, 0.35);
+    color: var(--text-primary);
+}
+.ms-sync-banner-warn i { color: #d97706; margin-top: 2px; flex-shrink: 0; }
+.ms-sync-banner-err {
+    background: rgba(200, 30, 30, 0.12);
+    border: 1px solid rgba(200, 30, 30, 0.35);
+    color: var(--text-primary);
+}
+.ms-sync-job {
+    margin: 12px 0; padding: 12px;
+    border: 1px solid var(--border-light); border-radius: var(--border-radius);
+    background: var(--bg-secondary);
+}
+.ms-sync-job-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.ms-sync-progress-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 6px 0; }
+.ms-sync-progress {
+    flex: 1 1 200px; height: 8px; border-radius: 999px; overflow: hidden;
+    background: var(--border-light);
+}
+.ms-sync-progress-bar { height: 100%; background: var(--primary); transition: width 0.2s ease; }
+.ms-sync-actions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 12px 0; }
+.ms-sync-action-box {
+    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+    padding: 12px; border: 1px solid var(--border-light); border-radius: var(--border-radius);
+    background: var(--bg-secondary);
+}
+.ms-sync-action-info .setting-help { margin: 4px 0 0; }
+.ms-sync-devices-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin: 14px 0 8px; }
+.ms-sync-devices-head h4 { margin: 0 0 2px; font-size: 14px; }
+.ms-sync-table-wrap { width: 100%; overflow-x: auto; }
+.ms-sync-table th, .ms-sync-table td { vertical-align: middle; }
+.ms-sync-col-check { width: 44px; text-align: center; }
+.ms-sync-col-check input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.ms-sync-dev-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ms-sync-dev-id { font-size: 12px; color: var(--text-secondary); }
+.ms-sync-badge {
+    display: inline-block; padding: 1px 6px; border-radius: 999px;
+    font-size: 11px; border: 1px solid var(--border-light); color: var(--text-secondary);
+}
+.ms-sync-badge-self { border-color: var(--primary); color: var(--primary); }
+.ms-sync-badge-dup { border-color: rgba(217, 119, 6, 0.5); color: #d97706; }
+.ms-sync-breakdown { font-size: 12px; color: var(--text-secondary); }
+.ms-sync-preview-list, .ms-sync-warnings { margin: 8px 0; padding-left: 18px; font-size: 13px; color: var(--text-secondary); }
